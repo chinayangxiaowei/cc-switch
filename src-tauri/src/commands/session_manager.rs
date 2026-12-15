@@ -230,6 +230,7 @@ pub async fn launch_session_terminal(
         crate::commands::terminal_launch::open_agy_resume_terminal(&provider, &conversation, cwd)?;
         return Ok(true);
     }
+    let command = crate::tool_runner::rewrite_interactive_command(&command)?;
     let command = with_resume_proxy(
         &command,
         crate::proxy::http_client::get_current_proxy_url().as_deref(),

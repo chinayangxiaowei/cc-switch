@@ -49,6 +49,10 @@ export interface GroupAccountRow {
   removeLabel?: string;
   /** 删除项不能点的原因（Kimi 正在用的号要先切走），照常列出、原因写在下面 */
   removeDisabledReason?: string;
+  /** 覆盖「重新登录」文案（从未登录过的 Claude 目录显示「登录」）。 */
+  reauthLabel?: string;
+  /** 当前账号是否提供保留目录的退出登录操作。 */
+  canLogout?: boolean;
 }
 
 export interface GroupLoginFlow {
@@ -118,6 +122,8 @@ interface ManagedAccountsGroupProps {
   onSetDefault?: (accountId: string) => void;
   settingDefault: boolean;
   onRemove: (accountId: string, login: string) => void;
+  /** 保留账号条目/目录，只退出当前登录。 */
+  onLogoutAccount?: (accountId: string) => void;
   removing: boolean;
   login: GroupLoginFlow;
   /** 确认框等 */
@@ -157,6 +163,7 @@ export function ManagedAccountsGroup({
   onSetDefault,
   settingDefault,
   onRemove,
+  onLogoutAccount,
   removing,
   login,
   children,
@@ -405,6 +412,7 @@ export function ManagedAccountsGroup({
             onReauth={reauth}
             onSetDefault={onSetDefault}
             onRemove={onRemove}
+            onLogout={onLogoutAccount}
           />
         ))}
 
@@ -713,6 +721,7 @@ interface AccountRowProps {
   onReauth: (accountId: string) => void;
   onSetDefault?: (accountId: string) => void;
   onRemove: (accountId: string, login: string) => void;
+  onLogout?: (accountId: string) => void;
 }
 
 function AccountRow({
@@ -728,6 +737,7 @@ function AccountRow({
   onReauth,
   onSetDefault,
   onRemove,
+  onLogout,
 }: AccountRowProps) {
   const { t } = useTranslation();
   const subId = useId();
@@ -794,7 +804,8 @@ function AccountRow({
           aria-describedby={busy ? pendingId : (loginBlockedId ?? subId)}
           onClick={() => onReauth(account.id)}
         >
-          {t("authCenter.reauth", { defaultValue: "重新登录" })}
+          {account.reauthLabel ??
+            t("authCenter.reauth", { defaultValue: "重新登录" })}
         </Button>
       )}
 
@@ -835,7 +846,8 @@ function AccountRow({
               className="min-h-[30px] flex-col items-start justify-center gap-0 rounded-control px-2.5 text-body data-[disabled]:opacity-100"
             >
               <span className={cn((busy || loginBlockedId) && "text-fg-3")}>
-                {t("authCenter.reauth", { defaultValue: "重新登录" })}
+                {account.reauthLabel ??
+                  t("authCenter.reauth", { defaultValue: "重新登录" })}
               </span>
               {busy && (
                 <span className="text-caption text-fg-3">
@@ -844,6 +856,15 @@ function AccountRow({
                   })}
                 </span>
               )}
+            </DropdownMenuItem>
+          )}
+          {account.canLogout && onLogout && (
+            <DropdownMenuItem
+              disabled={busy}
+              onSelect={() => onLogout(account.id)}
+              className="h-[30px] rounded-control px-2.5 text-body"
+            >
+              {t("authCenter.signOut", { defaultValue: "退出登录" })}
             </DropdownMenuItem>
           )}
           <DropdownMenuItem

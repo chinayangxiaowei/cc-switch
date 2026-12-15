@@ -467,9 +467,49 @@ pub(crate) fn detected_tool_command(
     detected_unix_tool_command(tool, args, deadline)
 }
 
+/// Build a command with the same tool discovery, PATH completion, shell environment, and process
+/// isolation as [`detected_tool_command`], but execute `program` instead of the discovered binary.
+/// The original tool is still located first so wrappers that finally `exec <tool>` see the same
+/// executable that a direct launch would use.
+pub(crate) fn detected_tool_command_with_program(
+    tool: &str,
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<std::process::Command, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = program;
+        detected_tool_command(tool, args, timeout)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if known_tool(tool).is_none() {
+            return Err(format!("Unsupported tool: {tool}"));
+        }
+        detected_unix_tool_command_as(
+            tool,
+            program,
+            args,
+            CommandDeadline::from_timeout(Some(timeout)),
+        )
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn detected_unix_tool_command(
     tool: &str,
+    args: &[&str],
+    deadline: Option<CommandDeadline>,
+) -> Result<std::process::Command, String> {
+    detected_unix_tool_command_as(tool, tool, args, deadline)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detected_unix_tool_command_as(
+    tool: &str,
+    program: &str,
     args: &[&str],
     deadline: Option<CommandDeadline>,
 ) -> Result<std::process::Command, String> {
@@ -485,7 +525,12 @@ fn detected_unix_tool_command(
         Some(login_path) => merge_path_segments(login_path, &inherited.to_string_lossy()).into(),
         None => inherited,
     };
-    let mut cmd = std::process::Command::new(&tool_path);
+    let command_path = if program == tool {
+        tool_path.as_os_str()
+    } else {
+        std::ffi::OsStr::new(program)
+    };
+    let mut cmd = std::process::Command::new(command_path);
     cmd.args(args)
         .env("PATH", prepend_search_dir_to_path(dir, &path));
     if let Some(env) = login_env {

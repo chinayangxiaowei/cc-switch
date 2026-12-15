@@ -99,6 +99,10 @@ pub(super) async fn collect_saved_official_accounts<R: tauri::Runtime>(
                 .list()
                 .await
                 .into_iter()
+                // A directory-only entry is a prepared local instance, not an authenticated
+                // official account. It belongs in the Auth Center but must not create a provider
+                // card until its first successful sign-in.
+                .filter(|account| !account.directory_only)
                 .map(|account| OfficialAccountEntry {
                     login: account.label(),
                     id: account.id,
@@ -210,7 +214,9 @@ pub(crate) async fn sync_all_official_account_cards_on_startup(app_handle: &taur
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::claude_account::ClaudeAccountState;
     use crate::database::Database;
+    use crate::services::claude_account::ClaudeAccountManager;
     use crate::test_support::TestHome;
     use std::sync::Arc;
 
@@ -245,6 +251,46 @@ mod tests {
             assert!(state
                 .db
                 .get_all_providers(&AppType::Codex)
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn prepared_claude_directory_is_not_a_card_but_can_be_removed() {
+        let _home = TestHome::new();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let manager = Arc::new(ClaudeAccountManager::new(
+            crate::config::get_app_config_dir(),
+        ));
+        let app = tauri::test::mock_builder()
+            .manage(ClaudeAccountState(manager.clone()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        tauri::async_runtime::block_on(async {
+            let prepared = manager.create_directory().await.unwrap();
+            assert!(prepared.directory_only);
+
+            let card_accounts =
+                collect_saved_official_accounts(app.handle(), &AppType::Claude, None)
+                    .await
+                    .unwrap();
+            assert!(card_accounts.is_empty());
+
+            crate::commands::auth::remove_account_and_cards(
+                app.handle(),
+                &state,
+                &AppType::Claude,
+                &prepared.id,
+            )
+            .await
+            .unwrap();
+            assert!(manager.list().await.is_empty());
+            assert!(state
+                .db
+                .get_all_providers(&AppType::Claude)
                 .unwrap()
                 .is_empty());
         });

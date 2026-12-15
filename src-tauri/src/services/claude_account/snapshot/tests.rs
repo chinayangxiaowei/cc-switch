@@ -53,6 +53,56 @@ fn profile(account: &str, org: &str) -> Value {
     json!({"accountUuid": account, "organizationUuid": org, "emailAddress": format!("{account}@x.com")})
 }
 
+#[test]
+fn logout_clears_account_login_but_keeps_each_directory_and_shared_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    let config = tmp.path().join("account/config");
+    let backup = backup_dir(&config);
+    let default = Slot::Default { home: home.clone() };
+    let slots = [
+        Slot::Account(config.clone()),
+        Slot::Account(backup.clone()),
+        default.clone(),
+    ];
+    for slot in &slots {
+        std::fs::create_dir_all(slot.secure_dir()).unwrap();
+        std::fs::write(
+            slot.global_config(),
+            serde_json::to_vec(&json!({
+                "machineID": "kept-device-id",
+                "oauthAccount": profile("acc", "org")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(&data).unwrap();
+    let store = MemoryStore::default();
+    for slot in &slots {
+        store.write(slot, &secret("org", "refresh")).unwrap();
+    }
+    update_state(&data, |state| {
+        state.login_expiry.insert("acc:org".to_string(), 42);
+    })
+    .unwrap();
+
+    logout_account_with(&data, "acc:org", &config, default, &store).unwrap();
+
+    for slot in &slots {
+        let remaining = store.read(slot).unwrap().unwrap();
+        assert!(!remaining.0.contains_key("claudeAiOauth"));
+        assert_eq!(remaining.0["mcpOAuth"]["server"], "kept-per-slot");
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(slot.global_config()).unwrap()).unwrap();
+        assert_eq!(doc["machineID"], "kept-device-id");
+        assert!(doc.get("oauthAccount").is_none());
+        assert!(slot.secure_dir().is_dir());
+    }
+    assert!(!load_state(&data).login_expiry.contains_key("acc:org"));
+}
+
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();

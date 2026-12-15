@@ -68,6 +68,7 @@ mod store;
 mod sync_utils;
 #[cfg(test)]
 mod test_support;
+mod tool_runner;
 
 mod tray;
 #[cfg(target_os = "windows")]
@@ -2008,6 +2009,7 @@ pub fn run() {
             commands::auth_remove_account,
             commands::auth_set_default_account,
             commands::auth_logout,
+            commands::claude_account_create_directory,
             commands::agy_account_quota,
             commands::agy_account_last_quota,
             commands::agy_account_import_current,
@@ -2026,6 +2028,7 @@ pub fn run() {
             commands::codebuddy_account_quota,
             commands::codebuddy_account_switch_provider,
             commands::claude_account_submit_paste,
+            commands::claude_account_logout,
             commands::get_claude_account_quota,
             commands::get_claude_default_plan,
             commands::get_claude_login_switch,

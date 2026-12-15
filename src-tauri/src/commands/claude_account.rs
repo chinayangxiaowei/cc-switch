@@ -20,6 +20,22 @@ pub async fn claude_account_submit_paste(
         .map_err(|error| error.to_string())
 }
 
+/// 退出所选 Claude 账号，但保留它的独立配置目录。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn claude_account_logout(
+    app: tauri::AppHandle,
+    account_id: String,
+    state: tauri::State<'_, ClaudeAccountState>,
+) -> Result<(), String> {
+    state
+        .0
+        .logout(account_id.trim())
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::tray::schedule_tray_status_check(&app);
+    Ok(())
+}
+
 /// 绑了账号的 Claude 官方卡的额度：按那个账号自己的登录查，带上它的套餐。
 /// 结果按账号写进托盘缓存（同 Codex 托管账号）：卡片和托盘悬停查到的是同一份。
 #[tauri::command(rename_all = "camelCase")]

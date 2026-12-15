@@ -51,6 +51,9 @@ pub struct ManagedAuthAccount {
     /// Claude 官方专用：凭据里的 `rateLimitTier`，区分 Max 5x / 20x
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit_tier: Option<String>,
+    /// Claude 官方专用：这一项目前只是尚未登录过的独立配置目录。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory_only: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -115,6 +118,7 @@ fn map_account(
         authenticated_at: account.authenticated_at,
         github_domain: account.github_domain,
         account_kind: None,
+        directory_only: false,
     }
 }
 
@@ -136,6 +140,7 @@ fn map_xai_account(
         login_expires_at: None,
         plan: None,
         rate_limit_tier: None,
+        directory_only: false,
     }
 }
 
@@ -157,6 +162,7 @@ pub(crate) fn map_agy_account(
         provider: AUTH_PROVIDER_AGY_OAUTH.to_string(),
         id: account.id,
         account_kind: None,
+        directory_only: false,
     }
 }
 
@@ -183,6 +189,7 @@ pub(crate) fn map_workbuddy_account(
         plan: None,
         rate_limit_tier: None,
         id: account.id,
+        directory_only: false,
     }
 }
 
@@ -206,6 +213,7 @@ pub(crate) fn map_codebuddy_account(
         account_kind: None,
         provider: AUTH_PROVIDER_CODEBUDDY_OAUTH.to_string(),
         id: account.id,
+        directory_only: false,
     }
 }
 
@@ -225,11 +233,25 @@ fn map_claude_account(account: ClaudeAccount) -> ManagedAuthAccount {
         provider: AUTH_PROVIDER_CLAUDE_OFFICIAL.to_string(),
         account_kind: None,
         id: account.id,
+        directory_only: account.directory_only,
     }
 }
 
 fn workbuddy_login_unsupported() -> String {
     "WorkBuddy accounts are added from the desktop app's current sign-in".to_string()
+}
+
+/// Claude 的账号目录是独立实例：先创建并列出来，之后用户再选择它登录。
+#[tauri::command]
+pub async fn claude_account_create_directory(
+    claude_state: State<'_, ClaudeAccountState>,
+) -> Result<ManagedAuthAccount, String> {
+    claude_state
+        .0
+        .create_directory()
+        .await
+        .map(map_claude_account)
+        .map_err(|error| error.to_string())
 }
 
 fn map_device_code_response(
@@ -389,12 +411,15 @@ pub async fn auth_start_login(
                 .to_string()),
             }
         }
-        // 同上：在新账号目录里跑 `claude auth login`，授权页地址是它要打开的那个
+        // 同上：在用户选中的独立账号目录里跑 `claude auth login`。
         AUTH_PROVIDER_CLAUDE_OFFICIAL => {
-            if target_account_id.is_some() {
-                return Err("Targeted re-authentication is only supported for Codex OAuth".into());
-            }
-            let start = claude_state.0.start_login(!copy_link).await?;
+            let target_account_id = target_account_id.ok_or_else(|| {
+                "Create or select a Claude account directory before signing in".to_string()
+            })?;
+            let start = claude_state
+                .0
+                .start_login(&target_account_id, !copy_link)
+                .await?;
             Ok(ManagedAuthDeviceCodeResponse {
                 provider: auth_provider.to_string(),
                 device_code: start.flow_id,
@@ -763,7 +788,9 @@ pub async fn auth_get_status(
             let accounts = claude_state.0.list().await;
             Ok(ManagedAuthStatus {
                 provider: auth_provider.to_string(),
-                authenticated: !accounts.is_empty(),
+                authenticated: accounts
+                    .iter()
+                    .any(|account| !account.directory_only && !account.requires_reauth),
                 default_account_id: None,
                 migration_error: None,
                 uncollected_login: None,
@@ -799,11 +826,22 @@ pub(crate) async fn remove_account_and_cards<R: tauri::Runtime>(
     use tauri::Manager;
     let _guard = state.proxy_service.lock_switch_for_app(app.as_str()).await;
     // An additive card has no pointers to move. Its manager checks the ID on removal.
-    if !app.spec().additive
-        && !super::official_cards_sync::collect_saved_official_accounts(handle, app, None)
+    let account_exists = if *app == AppType::Claude {
+        // Prepared Claude directories are intentionally excluded from official-card sync, but
+        // they are still Auth Center entries that users must be able to delete.
+        handle
+            .state::<ClaudeAccountState>()
+            .0
+            .list()
+            .await
+            .iter()
+            .any(|account| account.id == account_id)
+    } else {
+        super::official_cards_sync::collect_saved_official_accounts(handle, app, None)
             .await
             .is_some_and(|accounts| accounts.iter().any(|account| account.id == account_id))
-    {
+    };
+    if !app.spec().additive && !account_exists {
         return Err(AppError::localized(
             "auth.account.notFound",
             "这个账号不在这台电脑上",
@@ -976,7 +1014,6 @@ pub async fn auth_logout(
     copilot_state: State<'_, CopilotAuthState>,
     xai_state: State<'_, XaiOAuthState>,
     agy_state: State<'_, AgyAccountState>,
-    claude_state: State<'_, ClaudeAccountState>,
 ) -> Result<(), String> {
     let auth_provider = ensure_auth_provider(&auth_provider)?;
     let result = match auth_provider {
@@ -1000,14 +1037,8 @@ pub async fn auth_logout(
         AUTH_PROVIDER_WORKBUDDY_ACCOUNT => Err("WorkBuddy 账号请逐个删除".to_string()),
         // CodeBuddy 账号只能逐个删除，没有「删除全部」
         AUTH_PROVIDER_CODEBUDDY_OAUTH => Err("CodeBuddy 账号请逐个删除".to_string()),
-        AUTH_PROVIDER_CLAUDE_OFFICIAL => {
-            claude_state.0.remove_all().await?;
-            crate::services::provider::claude_official::refresh_live_after_account_change(
-                app_state.inner(),
-                &claude_state.0,
-            )
-            .await
-        }
+        // Claude 目录是独立实例，只允许用户选择一个目录退出，不能把「全部退出」解释成删目录。
+        AUTH_PROVIDER_CLAUDE_OFFICIAL => Err("Claude 账号请在对应目录上逐个退出登录".to_string()),
         _ => unreachable!(),
     };
     crate::tray::schedule_tray_status_check(&app);

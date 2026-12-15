@@ -451,8 +451,10 @@ fn spawn_login(
     opener: Option<&Path>,
     opened_file: &Path,
 ) -> Result<Child, AppError> {
-    let mut cmd = crate::commands::detected_tool_command(
+    let program = crate::tool_runner::resolve_program("claude").map_err(AppError::Message)?;
+    let mut cmd = crate::commands::detected_tool_command_with_program(
         "claude",
+        &program,
         &["auth", "login", "--claudeai"],
         LOCATE_TIMEOUT,
     )

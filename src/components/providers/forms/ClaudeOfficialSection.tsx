@@ -1,6 +1,6 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { authApi } from "@/lib/api";
@@ -152,6 +152,7 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
   helpSide,
 }) => {
   const { t, i18n } = useTranslation();
+  const queryClient = useQueryClient();
   const blocked = useClaudeLoginBlocked();
   const {
     accounts,
@@ -164,11 +165,37 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
     isPolling,
     isAddingAccount,
     isRemovingAccount,
-    addAccount,
+    reauthAccount,
+    retryAuth,
     removeAccount,
     cancelAuth,
     refetchStatus,
   } = useManagedAuth("claude_official");
+  const statusKey = ["managed-auth-status", "claude_official"];
+  const createDirectory = useMutation({
+    mutationFn: () => authApi.claudeAccountCreateDirectory(),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: statusKey });
+      toast.success(
+        t("authCenter.claude.directoryCreated", {
+          defaultValue: "已创建独立账号目录，请在该目录上选择登录。",
+        }),
+      );
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
+  });
+  const logoutDirectory = useMutation({
+    mutationFn: (accountId: string) => authApi.claudeAccountLogout(accountId),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: statusKey });
+      toast.success(
+        t("authCenter.claude.signedOut", {
+          defaultValue: "已退出登录，账号目录仍然保留。",
+        }),
+      );
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
+  });
   const accountUsers = useManagedAccountUsers("claude_official", null);
   const [removeTarget, setRemoveTarget] =
     React.useState<ManagedAccountRemoveTarget | null>(null);
@@ -182,7 +209,18 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
 
   const now = Date.now();
   const rows: GroupAccountRow[] = accounts.map((account) => {
-    const date = signedInDate(account.authenticated_at, i18n.language);
+    const directoryShort = account.id
+      .replace(/^directory:/, "")
+      .slice(0, 6);
+    const login = account.directory_only
+      ? t("authCenter.claude.directoryLabel", {
+          defaultValue: "Claude 目录 ({{short}})",
+          short: directoryShort,
+        })
+      : account.login;
+    const date = account.directory_only
+      ? null
+      : signedInDate(account.authenticated_at, i18n.language);
     const expiresAt = account.login_expires_at ?? null;
     // 记下的过期时间可能偏早（账号在自己的目录里被 Claude Code 刷新过），所以只写「可能」
     const expired = expiresAt !== null && expiresAt <= now;
@@ -194,7 +232,13 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
     const details: React.ReactNode[] = [];
     const plan = claudePlanLabel(t, account.plan, account.rate_limit_tier);
     if (plan) details.push(plan);
-    if (account.requires_reauth) {
+    if (account.directory_only) {
+      details.push(
+        t("authCenter.claude.directoryReady", {
+          defaultValue: "独立目录已创建，尚未登录",
+        }),
+      );
+    } else if (account.requires_reauth) {
       details.push(
         t("authCenter.claude.reauthNote", {
           defaultValue: "登录已失效，请重新登录",
@@ -227,12 +271,16 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
     const needsReauth = account.requires_reauth || expired;
     return {
       id: account.id,
-      login: account.login,
+      login,
       avatarUrl: account.avatar_url,
       details,
       isDefault: false,
       needsReauth,
       users: accountUsers([account.id]),
+      reauthLabel: account.directory_only
+        ? t("authCenter.signIn", { defaultValue: "登录" })
+        : undefined,
+      canLogout: !account.directory_only && !account.requires_reauth,
       quota: needsReauth ? undefined : (
         <ClaudeAccountQuota accountId={account.id} login={account.login} />
       ),
@@ -257,7 +305,7 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
               })
             : t("authCenter.group.claudeHelp", {
                 defaultValue:
-                  "Claude Code 的官方订阅账号（Pro / Max / Team）。在 Claude 官方卡上选一个账号，切到这张卡后，Claude Code 的登录会实时换成这个号；想同时用几个号，从卡片「打开终端」。登录令牌只留在本机，不上传、不刷新、不登出。第一次切换会自动收进 Claude Code 现在登录的号；切号后 Remote Control 会断开，提示缓存要重建。",
+                  "Claude Code 的官方订阅账号（Pro / Max / Team）。「添加账号」会先创建独立目录，准备好后再在该目录上登录。切到账号对应的官方卡后会实时换号；想同时用几个号，从卡片「打开终端」。登录令牌只留在本机，CC Switch 不上传、不自动刷新，只有你明确选择「退出登录」时才清除。第一次切换会自动收进 Claude Code 现在登录的号；切号后 Remote Control 会断开，提示缓存要重建。",
               })
       }
       helpSide={helpSide}
@@ -269,7 +317,7 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
       onRetryStatus={() => void refetchStatus()}
       emptyText={t("authCenter.claude.empty", {
         defaultValue:
-          "还没有添加 Claude 账号。要在多个订阅账号之间切换时在这里登录。",
+          "还没有 Claude 账号目录。请先添加一个目录，再在该目录上登录。",
       })}
       loginDisabledReason={
         blocked === "wsl"
@@ -279,11 +327,11 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
             })
           : undefined
       }
-      onAdd={addAccount}
+      onAdd={() => createDirectory.mutate()}
       canReauth
       reauthOnlyWhenExpired
-      // 用同一个账号再登录一次就会替换掉原来的登录
-      onReauth={() => addAccount()}
+      onReauth={(accountId) => reauthAccount(accountId)}
+      onLogoutAccount={(accountId) => logoutDirectory.mutate(accountId)}
       settingDefault={false}
       onRemove={(accountId, login) =>
         setRemoveTarget({ kind: "one", accountId, login })
@@ -297,7 +345,7 @@ export const ClaudeOfficialSection: React.FC<ClaudeOfficialSectionProps> = ({
         error,
         completedLogin: lastCompletedLogin,
         onCancel: cancelAuth,
-        onRetry: addAccount,
+        onRetry: retryAuth,
         extra: deviceCode ? (
           <ClaudePasteCode
             key={deviceCode.device_code}

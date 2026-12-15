@@ -15,12 +15,76 @@ impl ClaudeAccountManager {
                 org_name: None,
                 plan: Some("max".to_string()),
                 rate_limit_tier: None,
+                logged_out: false,
                 added_at: 1,
             },
         );
         self.persist(&store).unwrap();
         config_dir
     }
+}
+
+#[tokio::test]
+async fn creates_directory_before_login_and_persists_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = ClaudeAccountManager::new(tmp.path().to_path_buf());
+    let created = manager.create_directory().await.unwrap();
+    assert!(created.directory_only);
+    assert!(created.requires_reauth);
+    let local_id = local_id_from_directory_account_id(&created.id).unwrap();
+    let config_dir = layout::config_dir(tmp.path(), local_id);
+    assert!(config_dir.is_dir());
+
+    let reloaded = ClaudeAccountManager::new(tmp.path().to_path_buf());
+    let listed = reloaded.list().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+    assert!(listed[0].directory_only);
+
+    reloaded.remove(&created.id).await.unwrap();
+    assert!(!config_dir.exists());
+    assert!(reloaded.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn discovers_an_untracked_account_directory_without_deleting_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_id = "0123456789abcdef0123456789abcdef";
+    let config_dir = layout::config_dir(tmp.path(), local_id);
+    create_private_dir(&config_dir).unwrap();
+
+    let manager = ClaudeAccountManager::new(tmp.path().to_path_buf());
+    let listed = manager.list().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, directory_account_id(local_id));
+    assert!(listed[0].directory_only);
+    assert!(config_dir.is_dir());
+    assert!(load_store(tmp.path()).directories.contains_key(local_id));
+}
+
+#[tokio::test]
+async fn failed_login_keeps_the_selected_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = ClaudeAccountManager::new(tmp.path().to_path_buf());
+    let created = manager.create_directory().await.unwrap();
+    let local_id = local_id_from_directory_account_id(&created.id)
+        .unwrap()
+        .to_string();
+    let config_dir = layout::config_dir(tmp.path(), &local_id);
+
+    let result = manager
+        .finish_login(
+            local_id,
+            None,
+            login::LoginExit {
+                success: false,
+                message: "cancelled".to_string(),
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(config_dir.is_dir());
+    assert_eq!(manager.list().await[0].id, created.id);
 }
 
 #[tokio::test]
@@ -117,6 +181,7 @@ async fn corrupt_local_id_never_resolves() {
                 org_name: None,
                 plan: None,
                 rate_limit_tier: None,
+                logged_out: false,
                 added_at: 0,
             },
         );
@@ -217,6 +282,7 @@ async fn an_unreadable_account_file_is_kept_instead_of_overwritten() {
     let account = manager
         .finish_login(
             local_id,
+            None,
             login::LoginExit {
                 success: true,
                 message: String::new(),

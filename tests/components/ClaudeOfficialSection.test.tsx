@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   useManagedAuth: vi.fn(),
   openExternal: vi.fn(),
   submitPaste: vi.fn(),
+  createDirectory: vi.fn(),
+  logoutDirectory: vi.fn(),
   getLoginSwitch: vi.fn(),
   getStatus: vi.fn(),
 }));
@@ -39,6 +41,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
       ...actual.authApi,
       authGetStatus: mocks.getStatus,
       claudeAccountSubmitPaste: mocks.submitPaste,
+      claudeAccountCreateDirectory: mocks.createDirectory,
+      claudeAccountLogout: mocks.logoutDirectory,
       getClaudeLoginSwitch: mocks.getLoginSwitch,
     },
   };
@@ -55,6 +59,8 @@ const baseAuth = () => ({
   isAddingAccount: false,
   isRemovingAccount: false,
   addAccount: vi.fn(),
+  reauthAccount: vi.fn(),
+  retryAuth: vi.fn(),
   removeAccount: vi.fn(),
   cancelAuth: vi.fn(),
   logout: vi.fn(),
@@ -96,6 +102,8 @@ describe("ClaudeOfficialSection", () => {
     mocks.useManagedAuth.mockReset();
     mocks.openExternal.mockReset();
     mocks.submitPaste.mockReset();
+    mocks.createDirectory.mockReset().mockResolvedValue(undefined);
+    mocks.logoutDirectory.mockReset().mockResolvedValue(undefined);
     mocks.getLoginSwitch.mockReset().mockResolvedValue(loginSwitch());
     mocks.getStatus.mockReset();
   });
@@ -121,6 +129,55 @@ describe("ClaudeOfficialSection", () => {
     expect(
       screen.queryByRole("menuitem", { name: "重新登录" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("creates a persistent directory before starting sign-in", async () => {
+    const auth = baseAuth();
+    mocks.useManagedAuth.mockReturnValue(auth);
+    renderSection();
+
+    await userEvent.click(screen.getByRole("button", { name: "添加账号" }));
+    await waitFor(() => expect(mocks.createDirectory).toHaveBeenCalledOnce());
+    expect(auth.reauthAccount).not.toHaveBeenCalled();
+  });
+
+  it("starts sign-in only after selecting the created directory", async () => {
+    const auth = baseAuth();
+    auth.accounts = [
+      {
+        ...account(
+          "directory:0123456789abcdef0123456789abcdef",
+          "Claude 目录 (012345)",
+        ),
+        requires_reauth: true,
+        directory_only: true,
+      },
+    ];
+    mocks.useManagedAuth.mockReturnValue(auth);
+    renderSection();
+
+    expect(screen.getByText("独立目录已创建，尚未登录")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "登录" }));
+    expect(auth.reauthAccount).toHaveBeenCalledWith(
+      "directory:0123456789abcdef0123456789abcdef",
+    );
+  });
+
+  it("signs out one account while keeping its directory", async () => {
+    const auth = baseAuth();
+    auth.accounts = [account("acc:org", "me@example.com")];
+    mocks.useManagedAuth.mockReturnValue(auth);
+    renderSection();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "me@example.com 的更多操作" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "退出登录" }),
+    );
+    await waitFor(() =>
+      expect(mocks.logoutDirectory).toHaveBeenCalledWith("acc:org"),
+    );
   });
 
   it("says the link was copied when the browser is not to be opened", () => {
@@ -161,7 +218,7 @@ describe("ClaudeOfficialSection", () => {
     renderSection();
 
     await userEvent.click(screen.getByRole("button", { name: "重新登录" }));
-    expect(auth.addAccount).toHaveBeenCalled();
+    expect(auth.reauthAccount).toHaveBeenCalledWith("acc:org");
   });
 
   it("warns a week before a parked account's sign-in expires", async () => {
@@ -203,7 +260,7 @@ describe("ClaudeOfficialSection", () => {
       screen.getByText(/登录可能已过期|loginMaybeExpired/),
     ).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "重新登录" }));
-    expect(auth.addAccount).toHaveBeenCalled();
+    expect(auth.reauthAccount).toHaveBeenCalledWith("old:org");
   });
 
   it("shows quota for every account that can still sign in", () => {
@@ -323,7 +380,7 @@ describe("ClaudeOfficialSection", () => {
     const reauth = screen.getByRole("button", { name: "重新登录" });
     expect(reauth).toHaveAttribute("aria-disabled", "true");
     await userEvent.click(reauth);
-    expect(auth.addAccount).not.toHaveBeenCalled();
+    expect(auth.reauthAccount).not.toHaveBeenCalled();
   });
 
   it("shows neutral unbound copy without account switching for unbound official cards", () => {

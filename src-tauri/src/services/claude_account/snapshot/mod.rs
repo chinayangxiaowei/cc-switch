@@ -211,6 +211,57 @@ pub fn note_login_expiry(data_dir: &Path, account: &str, config_dir: &Path) {
     });
 }
 
+/// 退出一个托管账号，但保留它的独立目录和账号记录，之后可在同一目录重新登录。
+///
+/// 只移除 Claude 的账号凭据键和账号画像；MCP OAuth、插件密钥等目录级共享凭据保留。账号若
+/// 正在默认槽位中，也从默认槽位退出；账号目录及其切换备份里的旧登录一并清掉，避免下次切换
+/// 又把已退出的凭据恢复出来。
+pub fn logout_account(data_dir: &Path, account: &str, config_dir: &Path) -> Result<(), AppError> {
+    let store = store::platform_store();
+    logout_account_with(
+        data_dir,
+        account,
+        config_dir,
+        Slot::default_slot(),
+        store.as_ref(),
+    )
+}
+
+fn logout_account_with(
+    data_dir: &Path,
+    account: &str,
+    config_dir: &Path,
+    default: Slot,
+    store: &dyn CredentialStore,
+) -> Result<(), AppError> {
+    let _switch = SWITCH.lock_recover();
+    let mut slots = vec![
+        Slot::Account(config_dir.to_path_buf()),
+        Slot::Account(backup_dir(config_dir)),
+    ];
+    if default_owner(&default).as_deref() == Some(account) {
+        slots.push(default);
+    }
+
+    for slot in slots {
+        // 不为从未存在的备份槽位制造锁文件或空配置。
+        if !slot.secure_dir().exists() {
+            continue;
+        }
+        let _refresh = files::refresh_locks(&slot)?;
+        let _storage = files::storage_lock(&slot)?;
+        if let Some(secret) = store.read(&slot)? {
+            creds::strip_account_keys(store, &slot, &secret)?;
+        }
+        files::write_profile(&slot.global_config(), None)?;
+    }
+
+    let _ = update_state(data_dir, |state| {
+        state.login_expiry.remove(account);
+    });
+    Ok(())
+}
+
 /// 账号 key → 本机账号目录（已收录的）。
 pub trait Accounts {
     fn dir_of(&self, account: &str) -> Option<PathBuf>;

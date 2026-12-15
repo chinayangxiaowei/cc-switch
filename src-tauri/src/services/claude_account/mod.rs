@@ -1,6 +1,6 @@
 //! Claude Code 的官方订阅账号：每个账号一个独立的 `CLAUDE_CONFIG_DIR`（官方推荐的多账号用法）。
 //!
-//! - 加号：在新账号目录里运行官方的 `claude auth login`（见 `login`），令牌由 Claude Code
+//! - 加号：只新建一个独立账号目录；用户再选择这个目录登录或退出。登录令牌由 Claude Code
 //!   存进它自己的地方（macOS 钥匙串里按目录区分的条目，其他平台是目录里的 `.credentials.json`）；
 //! - 认人：只读 `.claude.json` 的 `oauthAccount` 这类非机密字段（见 `identity`）；
 //! - 用号：从卡片打开终端时设 `CLAUDE_CONFIG_DIR=<账号目录>`；切到绑了账号的官方卡时，
@@ -51,6 +51,9 @@ struct AccountData {
     /// 凭据里的 `rateLimitTier`（如 `default_claude_max_20x`），区分 Max 5x / 20x
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate_limit_tier: Option<String>,
+    /// 用户在授权中心明确退出过；目录和账号画像保留，但不能再当作有可用登录。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    logged_out: bool,
     added_at: i64,
 }
 
@@ -61,6 +64,15 @@ struct StoreFile {
     /// 账号 key → 本机数据
     #[serde(default)]
     accounts: BTreeMap<String, AccountData>,
+    /// 还没有成功登录过的独立目录。登录成功后会从这里移到 `accounts`；登录失败或取消时保留。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    directories: BTreeMap<String, DirectoryData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryData {
+    created_at: i64,
 }
 
 /// 给界面看的账号。
@@ -78,13 +90,35 @@ pub struct ClaudeAccount {
     pub requires_reauth: bool,
     /// 不在默认槽位时，登录约什么时候过期（毫秒，上次记下的）
     pub login_expires_at: Option<i64>,
+    /// 还没成功登录过、目前只有本机配置目录。
+    pub directory_only: bool,
 }
 
 impl ClaudeAccount {
     /// 界面上显示的名字：邮箱 > 组织名 > `Claude (<key 前 6 位>)`。
     pub fn label(&self) -> String {
+        if self.directory_only {
+            let local_id = self
+                .id
+                .strip_prefix(DIRECTORY_ACCOUNT_PREFIX)
+                .unwrap_or(&self.id);
+            let short: String = local_id.chars().take(6).collect();
+            return format!("Claude 目录 ({short})");
+        }
         account_label(&self.id, self.email.as_deref(), self.org_name.as_deref())
     }
+}
+
+const DIRECTORY_ACCOUNT_PREFIX: &str = "directory:";
+
+fn directory_account_id(local_id: &str) -> String {
+    format!("{DIRECTORY_ACCOUNT_PREFIX}{local_id}")
+}
+
+fn local_id_from_directory_account_id(account_id: &str) -> Option<&str> {
+    account_id
+        .strip_prefix(DIRECTORY_ACCOUNT_PREFIX)
+        .filter(|local_id| layout::valid_local_id(local_id))
 }
 
 fn account_label(id: &str, email: Option<&str>, org_name: Option<&str>) -> String {
@@ -124,6 +158,7 @@ enum FlowEnd {
 
 struct PendingLogin {
     local_id: String,
+    previous_account_id: Option<String>,
     login: RunningLogin,
 }
 
@@ -147,8 +182,9 @@ fn store_file_guard() -> std::sync::MutexGuard<'static, ()> {
 
 fn persist_store(data_dir: &Path, store: &StoreFile) -> Result<(), AppError> {
     let snapshot = StoreFile {
-        version: 1,
+        version: 2,
         accounts: store.accounts.clone(),
+        directories: store.directories.clone(),
     };
     let content = serde_json::to_vec_pretty(&snapshot)
         .map_err(|source| AppError::JsonSerialize { source })?;
@@ -157,6 +193,41 @@ fn persist_store(data_dir: &Path, store: &StoreFile) -> Result<(), AppError> {
 
 fn load_store(data_dir: &Path) -> StoreFile {
     crate::config::load_json_or_set_aside(&data_dir.join(STORE_FILENAME), "ClaudeAccount")
+}
+
+/// 把旧版登录失败/取消时留下、或异常退出后没来得及登记的安全目录补进列表。只认严格的
+/// 32 位 local_id 和其中现存的 `config/`，不会收录任意用户路径。
+fn discover_untracked_directories(data_dir: &Path, store: &mut StoreFile) -> bool {
+    let known: std::collections::BTreeSet<String> = store
+        .accounts
+        .values()
+        .map(|data| data.local_id.clone())
+        .chain(store.directories.keys().cloned())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(layout::accounts_root(data_dir)) else {
+        return false;
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let local_id = entry.file_name().to_string_lossy().into_owned();
+        if !layout::valid_local_id(&local_id)
+            || known.contains(&local_id)
+            || !layout::config_dir(data_dir, &local_id).is_dir()
+        {
+            continue;
+        }
+        let created_at = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()).ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        found.push((local_id, DirectoryData { created_at }));
+    }
+    let changed = !found.is_empty();
+    store.directories.extend(found);
+    changed
 }
 
 /// 同步一个账号目录的共享层（见 [`shared`]）。失败只记日志：共享不上不该挡住用号。
@@ -177,6 +248,11 @@ pub fn sync_all_shared(data_dir: &Path) {
             continue;
         }
         sync_shared(&layout::config_dir(data_dir, &data.local_id));
+    }
+    for local_id in store.directories.keys() {
+        if layout::valid_local_id(local_id) {
+            sync_shared(&layout::config_dir(data_dir, local_id));
+        }
     }
 }
 
@@ -229,7 +305,13 @@ pub fn note_plan(data_dir: &Path, account: &str, plan: &AccountPlan) {
 
 impl ClaudeAccountManager {
     pub fn new(data_dir: PathBuf) -> Self {
-        let store = load_store(&data_dir);
+        let mut store = load_store(&data_dir);
+        if discover_untracked_directories(&data_dir, &mut store) {
+            let _file = store_file_guard();
+            if let Err(error) = persist_store(&data_dir, &store) {
+                log::warn!("[ClaudeAccount] 记录遗留账号目录失败: {error}");
+            }
+        }
         Self {
             data_dir,
             store: Mutex::new(store),
@@ -238,38 +320,86 @@ impl ClaudeAccountManager {
         }
     }
 
-    // ---------- 加号 ----------
+    // ---------- 目录、登录 ----------
 
-    /// 新建账号目录，在里面启动 `claude auth login`，拿到登录链接后返回。
-    /// `open_browser` 为假（授权中心关了「登录时自动打开浏览器」）时不让 Claude Code 自己打开浏览器。
-    pub async fn start_login(&self, open_browser: bool) -> Result<LoginStart, AppError> {
+    /// 只创建一个可长期保留的独立账号目录；登录是之后针对这个目录发起的另一项操作。
+    pub async fn create_directory(&self) -> Result<ClaudeAccount, AppError> {
         let local_id = layout::new_local_id();
-        let home = layout::account_home(&self.data_dir, &local_id);
         let config_dir = layout::config_dir(&self.data_dir, &local_id);
         layout::assert_config_dir(&self.data_dir, &config_dir)?;
         create_private_dir(&config_dir)?;
         {
-            // 登录前先接好共享目录，Claude Code 首次启动就写进共享的位置
             let config_dir = config_dir.clone();
             let _ = tokio::task::spawn_blocking(move || sync_shared(&config_dir)).await;
         }
 
-        let login = match login::start(config_dir, home, LOGIN_TIMEOUT, open_browser).await {
-            Ok(login) => login,
-            Err(error) => {
-                self.discard_dir(&local_id).await;
-                return Err(error);
+        let created_at = chrono::Utc::now().timestamp();
+        let mut store = self.store.lock().await;
+        let file = store_file_guard();
+        *store = load_store(&self.data_dir);
+        store
+            .directories
+            .insert(local_id.clone(), DirectoryData { created_at });
+        if let Err(error) = self.persist(&store) {
+            drop(file);
+            drop(store);
+            self.discard_dir(&local_id).await;
+            return Err(error);
+        }
+        drop(file);
+        Ok(directory_account(&local_id, created_at))
+    }
+
+    /// 在用户选中的账号目录里启动 `claude auth login`，拿到登录链接后返回。
+    /// `open_browser` 为假（授权中心关了「登录时自动打开浏览器」）时不让 Claude Code 自己打开浏览器。
+    pub async fn start_login(
+        &self,
+        account_id: &str,
+        open_browser: bool,
+    ) -> Result<LoginStart, AppError> {
+        let (local_id, previous_account_id) = {
+            let mut store = self.store.lock().await;
+            *store = load_store(&self.data_dir);
+            if let Some(local_id) = local_id_from_directory_account_id(account_id) {
+                if !store.directories.contains_key(local_id) {
+                    return Err(account_not_found());
+                }
+                (local_id.to_string(), None)
+            } else {
+                let Some(data) = store.accounts.get(account_id) else {
+                    return Err(account_not_found());
+                };
+                (data.local_id.clone(), Some(account_id.to_string()))
             }
         };
-        let flow_id = local_id.clone();
+        let home = layout::account_home(&self.data_dir, &local_id);
+        let config_dir = layout::config_dir(&self.data_dir, &local_id);
+        layout::assert_config_dir(&self.data_dir, &config_dir)?;
+        // 用户可能手动清过目录：保留账号实例并在再次登录时重建，而不是悄悄换一个 local_id。
+        create_private_dir(&config_dir)?;
+        {
+            let config_dir = config_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || sync_shared(&config_dir)).await;
+        }
+
+        // 启动失败也保留目录，用户修好 runner/CLI 后可在同一个实例上重试。
+        let login = login::start(config_dir, home, LOGIN_TIMEOUT, open_browser).await?;
+        let flow_id = layout::new_local_id();
         let auth_url = login.auth_url.clone();
         let browser_opened = login.browser_opened;
 
         let mut pending = self.pending.lock().await;
         self.ended_flows().clear();
-        // 同时只留一个进行中的登录：再点一次「添加账号」就丢掉上一个
+        // 同时只留一个进行中的登录：再登录另一个目录就取消上一个，但两个目录都保留。
         let stale: Vec<PendingLogin> = pending.drain().map(|(_, entry)| entry).collect();
-        pending.insert(flow_id.clone(), PendingLogin { local_id, login });
+        pending.insert(
+            flow_id.clone(),
+            PendingLogin {
+                local_id,
+                previous_account_id,
+                login,
+            },
+        );
         drop(pending);
         for entry in stale {
             self.abandon(entry);
@@ -285,7 +415,7 @@ impl ClaudeAccountManager {
     /// 还没登完时返回 `Ok(None)`；成功时收录账号并返回它。同一个账号再登录一次会替换掉
     /// 旧目录（旧登录通常已经失效，这就是「重新登录」）。
     pub async fn poll_login(&self, flow_id: &str) -> Result<Option<ClaudeAccount>, AppError> {
-        let (local_id, exit) = {
+        let (local_id, previous_account_id, exit) = {
             let mut pending = self.pending.lock().await;
             match self.ended_flows().get(flow_id) {
                 Some(FlowEnd::Finishing) => return Ok(None),
@@ -302,9 +432,8 @@ impl ClaudeAccountManager {
             match entry.login.done.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return Ok(None),
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    let entry = pending.remove(flow_id).expect("entry exists");
+                    pending.remove(flow_id).expect("entry exists");
                     drop(pending);
-                    self.discard_dir(&entry.local_id).await;
                     return Err(AppError::Message("登录被中断".into()));
                 }
                 Ok(exit) => {
@@ -312,11 +441,11 @@ impl ClaudeAccountManager {
                     // 还拿着 pending 锁时登记，别的轮询要么看到 pending、要么看到这里
                     self.ended_flows()
                         .insert(flow_id.to_string(), FlowEnd::Finishing);
-                    (entry.local_id, exit)
+                    (entry.local_id, entry.previous_account_id, exit)
                 }
             }
         };
-        let result = self.finish_login(local_id, exit).await;
+        let result = self.finish_login(local_id, previous_account_id, exit).await;
         let mut ended = self.ended_flows();
         match &result {
             Ok(Some(account)) => {
@@ -334,14 +463,14 @@ impl ClaudeAccountManager {
         self.ended.lock_recover()
     }
 
-    /// 登录进程结束之后：成功就读身份、收录账号；失败就删掉目录。
+    /// 登录进程结束之后：成功就读身份、把目录收录成账号；失败仍保留目录供重试。
     async fn finish_login(
         &self,
         local_id: String,
+        previous_account_id: Option<String>,
         exit: login::LoginExit,
     ) -> Result<Option<ClaudeAccount>, AppError> {
         if !exit.success {
-            self.discard_dir(&local_id).await;
             return Err(AppError::Message(exit.message));
         }
 
@@ -354,7 +483,6 @@ impl ClaudeAccountManager {
                 .flatten()
         };
         let Some(found) = identity::read_identity(&config_dir) else {
-            self.discard_dir(&local_id).await;
             return Err(AppError::localized(
                 "claude.account.identity_missing",
                 "登录完成了，但读不到账号资料，请重试",
@@ -371,6 +499,15 @@ impl ClaudeAccountManager {
         let mut store = self.store.lock().await;
         let file = store_file_guard();
         *store = load_store(&self.data_dir);
+        store.directories.remove(&local_id);
+        if previous_account_id.as_deref() != Some(found.key.as_str()) {
+            if let Some(previous) = previous_account_id.as_ref() {
+                store.accounts.remove(previous);
+                let _ = snapshot::update_state(&self.data_dir, |state| {
+                    state.login_expiry.remove(previous);
+                });
+            }
+        }
         let data = AccountData {
             local_id: local_id.clone(),
             email: found
@@ -383,6 +520,7 @@ impl ClaudeAccountManager {
                 .or_else(|| status.as_ref().and_then(|s| s.org_name.clone())),
             plan: status.and_then(|s| s.subscription_type),
             rate_limit_tier: None,
+            logged_out: false,
             added_at: chrono::Utc::now().timestamp(),
         };
         let replaced = store.accounts.insert(found.key.clone(), data);
@@ -445,31 +583,29 @@ impl ClaudeAccountManager {
         entry.login.submit_paste(raw).await
     }
 
-    /// 杀掉登录进程，等它退出后删掉目录。
+    /// 杀掉登录进程。账号目录属于独立实例，取消登录不删除它。
     fn abandon(&self, entry: PendingLogin) {
         entry.login.cancel();
-        let home = layout::account_home(&self.data_dir, &entry.local_id);
-        let config_dir = layout::config_dir(&self.data_dir, &entry.local_id);
-        let done = entry.login.done;
-        tokio::spawn(async move {
-            let _ = done.await;
-            let _ =
-                tokio::task::spawn_blocking(move || remove_account_files(&home, &config_dir)).await;
-        });
     }
 
     // ---------- 列表、删除、解析 ----------
 
     pub async fn list(&self) -> Vec<ClaudeAccount> {
-        let accounts: Vec<(String, AccountData)> = {
+        let (accounts, directories) = {
             let mut store = self.store.lock().await;
             // 别处（记套餐等）可能直接改过磁盘上的账号表
             *store = load_store(&self.data_dir);
-            store
+            let accounts: Vec<(String, AccountData)> = store
                 .accounts
                 .iter()
                 .map(|(key, data)| (key.clone(), data.clone()))
-                .collect()
+                .collect();
+            let directories: Vec<(String, DirectoryData)> = store
+                .directories
+                .iter()
+                .map(|(local_id, data)| (local_id.clone(), data.clone()))
+                .collect();
+            (accounts, directories)
         };
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -485,6 +621,12 @@ impl ClaudeAccountManager {
                     account
                 })
                 .collect();
+            list.extend(
+                directories
+                    .iter()
+                    .filter(|(local_id, _)| layout::valid_local_id(local_id))
+                    .map(|(local_id, data)| directory_account(local_id, data.created_at)),
+            );
             list.sort_by_key(|account| account.label().to_lowercase());
             list
         })
@@ -497,16 +639,65 @@ impl ClaudeAccountManager {
         let mut store = self.store.lock().await;
         let file = store_file_guard();
         *store = load_store(&self.data_dir);
-        let Some(data) = store.accounts.remove(account_id) else {
-            return Err(account_not_found());
-        };
+        let (local_id, account_key) =
+            if let Some(local_id) = local_id_from_directory_account_id(account_id) {
+                if store.directories.remove(local_id).is_none() {
+                    return Err(account_not_found());
+                }
+                (local_id.to_string(), None)
+            } else {
+                let Some(data) = store.accounts.remove(account_id) else {
+                    return Err(account_not_found());
+                };
+                (data.local_id, Some(account_id))
+            };
         self.persist(&store)?;
-        let _ = snapshot::update_state(&self.data_dir, |state| {
-            state.login_expiry.remove(account_id);
-        });
+        if let Some(account_key) = account_key {
+            let _ = snapshot::update_state(&self.data_dir, |state| {
+                state.login_expiry.remove(account_key);
+            });
+        }
         drop(file);
         drop(store);
-        self.discard_dir(&data.local_id).await;
+        self.discard_dir(&local_id).await;
+        Ok(())
+    }
+
+    /// 退出所选账号，但保留目录、共享层和账号记录，以后仍在同一目录重新登录。
+    pub async fn logout(&self, account_id: &str) -> Result<(), AppError> {
+        if local_id_from_directory_account_id(account_id).is_some() {
+            // 从未登录过的目录已经处于退出状态。
+            return Ok(());
+        }
+        let local_id = {
+            let mut store = self.store.lock().await;
+            *store = load_store(&self.data_dir);
+            let Some(data) = store.accounts.get(account_id) else {
+                return Err(account_not_found());
+            };
+            data.local_id.clone()
+        };
+        if !layout::valid_local_id(&local_id) {
+            return Err(account_not_found());
+        }
+        let data_dir = self.data_dir.clone();
+        let config_dir = layout::config_dir(&data_dir, &local_id);
+        let account_id = account_id.to_string();
+        let logout_account_id = account_id.clone();
+        tokio::task::spawn_blocking(move || {
+            snapshot::logout_account(&data_dir, &logout_account_id, &config_dir)
+        })
+        .await
+        .map_err(|error| AppError::Message(error.to_string()))??;
+        let mut store = self.store.lock().await;
+        let file = store_file_guard();
+        *store = load_store(&self.data_dir);
+        let Some(data) = store.accounts.get_mut(&account_id) else {
+            return Err(account_not_found());
+        };
+        data.logged_out = true;
+        self.persist(&store)?;
+        drop(file);
         Ok(())
     }
 
@@ -516,12 +707,16 @@ impl ClaudeAccountManager {
         *store = load_store(&self.data_dir);
         let removed: Vec<(String, AccountData)> =
             std::mem::take(&mut store.accounts).into_iter().collect();
+        let directories: Vec<String> = std::mem::take(&mut store.directories).into_keys().collect();
         self.persist(&store)?;
         let _ = snapshot::update_state(&self.data_dir, |state| state.login_expiry.clear());
         drop(file);
         drop(store);
         for (_, data) in &removed {
             self.discard_dir(&data.local_id).await;
+        }
+        for local_id in directories {
+            self.discard_dir(&local_id).await;
         }
         Ok(removed.into_iter().map(|(key, _)| key).collect())
     }
@@ -563,10 +758,26 @@ fn to_account(key: &str, data: &AccountData, data_dir: &Path) -> ClaudeAccount {
         authenticated_at: data.added_at,
         // 被移进默认槽位的账号，自己的槽位是空的；槽位空了但有收回时留的备份，切换会用备份
         requires_reauth: !layout::valid_local_id(&data.local_id)
+            || data.logged_out
             || (!has_credentials(&config_dir)
                 && !has_credentials(&snapshot::backup_dir(&config_dir))
                 && !snapshot::is_live(key)),
         login_expires_at: None,
+        directory_only: false,
+    }
+}
+
+fn directory_account(local_id: &str, created_at: i64) -> ClaudeAccount {
+    ClaudeAccount {
+        id: directory_account_id(local_id),
+        email: None,
+        org_name: None,
+        plan: None,
+        rate_limit_tier: None,
+        authenticated_at: created_at,
+        requires_reauth: true,
+        login_expires_at: None,
+        directory_only: true,
     }
 }
 

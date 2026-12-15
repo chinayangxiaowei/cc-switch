@@ -48,6 +48,8 @@ export interface ManagedAuthAccount {
   plan?: string | null;
   /** Claude official only: `rateLimitTier` (e.g. `default_claude_max_20x`), tells Max from Ultra (formerly Max 5x / 20x). */
   rate_limit_tier?: string | null;
+  /** Claude official only: this entry is an independent config directory that has never signed in. */
+  directory_only?: boolean;
 }
 
 export interface ManagedAuthStatus {
@@ -143,6 +145,16 @@ export async function authLogout(
   return invoke("auth_logout", {
     authProvider,
   });
+}
+
+/** Create a persistent Claude config directory without starting sign-in. */
+export async function claudeAccountCreateDirectory(): Promise<ManagedAuthAccount> {
+  return invoke<ManagedAuthAccount>("claude_account_create_directory");
+}
+
+/** Sign out one managed Claude directory while keeping the directory and shared links. */
+export async function claudeAccountLogout(accountId: string): Promise<void> {
+  return invoke("claude_account_logout", { accountId });
 }
 
 /** 「添加账号」等待中再开一个跑 `agy` 的终端（不重置这次登录）。 */

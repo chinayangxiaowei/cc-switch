@@ -5498,7 +5498,7 @@
       "workbuddyHelp": "{{app}} 데스크톱 앱의 공식 로그인입니다. CC Switch는 사용자를 대신해 {{app}}에 로그인할 수 없으며, {{app}}에 현재 로그인된 계정의 로그인 파일 전체를 스냅샷으로 저장합니다. 계정을 전환하려면 계정의 ‘…’ 메뉴에서 ‘{{app}}에서 이 계정 사용’을 선택하거나, 공급자 목록에서 해당 계정에 연결된 ‘WorkBuddy 공식 로그인’ 카드의 ‘추가’를 클릭하세요. ‘추가됨’ 상태인 공식 카드는 동시에 하나만 유지됩니다. 스냅샷은 이 컴퓨터에서만 사용할 수 있으며 클라우드로 동기화되지 않습니다.",
       "claudeHelpTerminal": "Claude Code 공식 구독 계정(Pro / Max / Team)입니다. 설정에서 Claude 설정 디렉터리를 별도로 지정한 경우, 카드를 전환해도 Claude Code의 로그인 계정은 바뀌지 않습니다. Claude 공식 공급자 카드에서 계정을 선택한 다음, 해당 카드의 ‘터미널 열기’를 이용하세요.",
       "claudeHelpWsl": "Claude Code 공식 구독 계정(Pro / Max / Team)입니다. Claude 설정 디렉터리가 WSL에 있는 경우는 아직 지원하지 않습니다. 추후 지원할 예정입니다.",
-      "claudeHelp": "Claude Code 공식 구독 계정(Pro / Max / Team)입니다. Claude 공식 공급자 카드에서 계정을 선택하고 해당 카드로 전환하면 Claude Code의 로그인 계정이 즉시 해당 계정으로 바뀝니다. 여러 계정을 동시에 사용하려면 각 카드의 ‘터미널 열기’를 이용하세요. 로그인 토큰은 이 컴퓨터에만 보관되며 업로드되거나 갱신되지 않고, 계정도 로그아웃되지 않습니다. 처음 전환할 때 Claude Code에 현재 로그인된 계정이 자동으로 추가됩니다. 계정을 전환하면 Remote Control 연결이 끊기며 프롬프트 캐시를 다시 생성해야 합니다."
+      "claudeHelp": "Claude Code 공식 구독 계정(Pro / Max / Team)입니다. ‘계정 추가’는 먼저 독립 디렉터리를 만들며, 준비되면 그 디렉터리에서 로그인합니다. 계정의 공식 카드로 전환하면 Claude Code 로그인이 즉시 바뀌고, ‘터미널 열기’로 여러 계정을 동시에 사용할 수 있습니다. 로그인 토큰은 이 컴퓨터에만 보관되며 CC Switch가 업로드하거나 자동 갱신하지 않고, 사용자가 명시적으로 ‘로그아웃’을 선택할 때만 제거됩니다. 처음 전환할 때 현재 Claude Code 계정이 저장되며, 전환 시 Remote Control 연결이 끊기고 프롬프트 캐시가 다시 생성됩니다."
     },
     "addAccount": "계정 추가",
     "accountMenu": "{{login}}의 추가 작업",
@@ -5507,6 +5507,8 @@
     "inUseBy": "{{app}}에서 사용 중",
     "switchAppTo": "{{app}}에서 이 계정 사용",
     "reauth": "다시 로그인",
+    "signIn": "로그인",
+    "signOut": "로그아웃",
     "busyHint": "먼저 진행 중인 로그인을 완료하거나 취소하세요",
     "default": "기본값",
     "needsReauth": "다시 로그인 필요",
@@ -5653,10 +5655,14 @@
       "pasteSubmit": "제출",
       "reauthNote": "로그인 정보가 만료되었습니다. 다시 로그인해 주세요.",
       "addedOn": "{{date}}에 추가됨",
+      "directoryLabel": "Claude 디렉터리 ({{short}})",
+      "directoryCreated": "독립 계정 디렉터리를 만들었습니다. 해당 디렉터리에서 로그인을 선택하세요.",
+      "directoryReady": "독립 디렉터리 생성됨, 아직 로그인하지 않음",
+      "signedOut": "로그아웃했습니다. 계정 디렉터리는 유지됩니다.",
       "loginExpiresOn": "로그인 정보는 {{date}}경 만료되며, 이후 다시 로그인해야 합니다.",
       "loginMaybeExpired": "로그인 정보가 만료되었을 수 있습니다. 이 계정으로 전환하기 전에 다시 로그인해 주세요.",
       "statusLoadFailed": "Claude 계정을 불러올 수 없습니다. 다시 시도해 주세요.",
-      "empty": "아직 추가된 Claude 계정이 없습니다. 여러 구독 계정 간에 전환하려면 여기에서 로그인하세요.",
+      "empty": "Claude 계정 디렉터리가 아직 없습니다. 하나를 추가한 다음 해당 디렉터리에서 로그인하세요.",
       "removeNote": "CC Switch에 저장된 이 계정의 로그인 정보만 삭제합니다. 다른 곳에서는 로그아웃되지 않으며, Claude Code의 현재 로그인 상태(~/.claude)에도 영향을 주지 않습니다. 이 계정에 연결된 카드는 Claude Code에 현재 로그인된 계정을 사용하도록 변경됩니다.",
       "wslUnsupported": "Claude 설정 디렉터리가 WSL에 있으면 아직 Claude 계정을 추가하거나 전환할 수 없습니다."
     },
